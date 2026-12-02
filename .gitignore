@@ -1,0 +1,10 @@
+# Runtime state created by prefect-postgres.sh when PREFECT_STACK_DIR is the
+# repository itself (the default).
+/images/
+/database/
+/logs/
+/run/
+/prefect/
+
+# Local settings; may hold the database password.
+/prefect-postgres.conf

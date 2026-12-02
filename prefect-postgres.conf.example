@@ -1,0 +1,113 @@
+# Settings for prefect-postgres.sh on one deployment (one cluster, one user).
+#
+#   cp prefect-postgres.conf.example prefect-postgres.conf
+#
+# Go through part 1 and set what differs on your cluster, then check the result:
+#
+#   ./prefect-postgres.sh config
+#
+# The launcher sources this file as bash, so "module load" and "export" work
+# here. Values set here win over the environment. An empty value means "use the
+# default". README.md has the full description of each setting.
+
+# =============================================================================
+# 1. Review for every deployment
+# =============================================================================
+
+# --- Container runtime -------------------------------------------------------
+# Whatever makes apptainer or singularity available in your shell, if anything
+# is needed.
+#module load singularity
+
+# Command to run. Empty: apptainer if it is in PATH, otherwise singularity.
+CONTAINER_RUNTIME=
+
+# --- Storage -----------------------------------------------------------------
+# Directory for the images, the database, the logs and the pid files. It needs
+# a few GB, and has to be visible from the node the services run on. Project or
+# scratch space is a better place than a small home quota, but mind any purge
+# policy: the database lives here.
+# Empty: the directory this script is in.
+PREFECT_STACK_DIR=
+
+# The container runtime keeps its own download cache in your home directory and
+# unpacks images under /tmp while pulling. Move them if either is tight.
+# (Use the SINGULARITY_ names with Singularity.)
+#export APPTAINER_CACHEDIR=/scratch/$USER/apptainer-cache
+#export APPTAINER_TMPDIR=/scratch/$USER/apptainer-tmp
+
+# --- Ports -------------------------------------------------------------------
+# Both services use the node's network directly, and a login node is shared:
+# somebody else may already hold these ports. Check with
+# "ss -ltn | grep -E ':(5432|4200) '" (no output means both are free).
+POSTGRES_PORT=5432
+PREFECT_SERVER_API_PORT=4200
+
+# --- Addresses ---------------------------------------------------------------
+# Host name that flows on compute nodes use to reach the server. Set it when
+# compute nodes know this node under another name than `hostname` prints.
+# Empty: the host name of the node the server is started on.
+PREFECT_SERVER_PUBLIC_HOST=
+
+# URL your *browser* uses to reach the API when the dashboard is open.
+# Through an SSH tunnel this is http://localhost:4200/api.
+# Empty: http://<public host>:<api port>/api
+PREFECT_SERVER_UI_API_URL=
+
+# --- Size --------------------------------------------------------------------
+# Number of server worker processes. Each one also holds up to 15 database
+# connections. Lower this if the node limits processes or memory per user.
+UVICORN_WORKERS=6
+
+# --- Versions ----------------------------------------------------------------
+# Container images: a docker:// URI, or the path of a .sif file you already
+# have. Keep PostgreSQL on one major version for the life of the database; an
+# existing database does not start under another major version.
+POSTGRES_IMAGE=docker://postgres:18
+# The Prefect client in your flow environment should not be newer than the
+# server. Pin a release here (e.g. docker://prefecthq/prefect:3.9.6-python3.12)
+# if 3-latest does not suit.
+PREFECT_IMAGE=docker://prefecthq/prefect:3-latest
+
+# --- Filesystem workarounds --------------------------------------------------
+# Only needed when PREFECT_STACK_DIR is on a filesystem that cannot hold unix
+# sockets or does not support file locks (some parallel filesystems). Point
+# these at node-local directories that only you can write to, for example
+# /tmp/$USER-prefect/postgresql and /tmp/$USER-prefect/ui.
+# Empty: run/postgresql and prefect/ui under PREFECT_STACK_DIR.
+POSTGRES_SOCKET_DIR=
+PREFECT_SERVER_UI_STATIC_DIRECTORY=
+
+# =============================================================================
+# 2. Usually left alone
+#    The defaults are shown; uncomment a line to change it.
+# =============================================================================
+
+# Database user and name. Only used when the database is first created.
+#POSTGRES_USER=prefect
+#POSTGRES_DB=prefect
+
+# Database password. Empty: a random one is generated on first start and kept
+# in database/postgres.password. If you set one here, "chmod 600" this file.
+#POSTGRES_PASSWORD=
+
+# PostgreSQL max_connections. Empty: UVICORN_WORKERS x 15 + 10.
+#POSTGRES_MAX_CONNECTIONS=
+
+# Address the Prefect API binds to. 0.0.0.0 lets compute nodes reach it.
+#PREFECT_SERVER_API_HOST=0.0.0.0
+
+# Requests a worker serves before it is replaced. 0 turns this off.
+#UVICORN_LIMIT_MAX_REQUESTS=4096
+
+# Database clean-up service: what it prunes, and after how many seconds.
+#PREFECT_SERVER_SERVICES_DB_VACUUM_ENABLED=events,flow_runs
+#PREFECT_SERVER_SERVICES_DB_VACUUM_RETENTION_PERIOD=1209600
+
+# Seconds to wait for a service to come up / to shut down.
+#START_TIMEOUT=300
+#STOP_TIMEOUT=60
+
+# Any other Prefect setting reaches the server through the runtime's prefix.
+#export APPTAINERENV_PREFECT_SERVER_LOGGING_LEVEL=DEBUG
+#export SINGULARITYENV_PREFECT_SERVER_LOGGING_LEVEL=DEBUG
