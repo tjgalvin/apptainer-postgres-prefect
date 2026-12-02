@@ -31,7 +31,8 @@ CONTAINER_RUNTIME=
 PREFECT_STACK_DIR=
 
 # The container runtime keeps its own download cache in your home directory and
-# unpacks images under /tmp while pulling. Move them if either is tight.
+# unpacks images under /tmp while pulling. Move them if either is tight; the
+# launcher creates the directories if they are missing.
 # (Use the SINGULARITY_ names with Singularity.)
 #export APPTAINER_CACHEDIR=/scratch/$USER/apptainer-cache
 #export APPTAINER_TMPDIR=/scratch/$USER/apptainer-tmp

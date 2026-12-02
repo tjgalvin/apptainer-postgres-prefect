@@ -118,7 +118,7 @@ for anything the file does not set.
 | `module load ...` line | none | Whatever puts `apptainer` or `singularity` in `PATH` on your cluster. |
 | `CONTAINER_RUNTIME` | `apptainer`, else `singularity` | Container command to use, if the automatic choice is wrong. |
 | `PREFECT_STACK_DIR` | directory of the script | Where images, database, logs and pid files are kept. Needs a few GB and must not be purged. |
-| `APPTAINER_CACHEDIR`, `APPTAINER_TMPDIR` | `~/.apptainer/cache`, `/tmp` | The runtime's own download cache and scratch space for pulling. Move them if home or `/tmp` is tight. |
+| `APPTAINER_CACHEDIR`, `APPTAINER_TMPDIR` | `~/.apptainer/cache`, `/tmp` | The runtime's own download cache and scratch space for pulling. Move them if home or `/tmp` is tight. The launcher creates them if missing. |
 | `POSTGRES_PORT` | `5432` | Port PostgreSQL listens on, on `127.0.0.1` only. Must be free on the node. |
 | `PREFECT_SERVER_API_PORT` | `4200` | Port of the Prefect API and dashboard. Must be free on the node. |
 | `PREFECT_SERVER_PUBLIC_HOST` | host name of the node | Host name flows on compute nodes use to reach the server. |

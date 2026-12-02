@@ -156,19 +156,27 @@ RUN_OPTS=(--cleanenv --no-home)
 # ----------------------------------------------------------------------------
 
 find_runtime() {
-    local c
+    local c v
     if [[ -n $CONTAINER_RUNTIME ]]; then
         command -v "$CONTAINER_RUNTIME" >/dev/null 2>&1 ||
             die "CONTAINER_RUNTIME='$CONTAINER_RUNTIME' is not in PATH"
-        return
+    else
+        for c in apptainer singularity; do
+            if command -v "$c" >/dev/null 2>&1; then
+                CONTAINER_RUNTIME=$c
+                break
+            fi
+        done
+        [[ -n $CONTAINER_RUNTIME ]] ||
+            die "neither apptainer nor singularity is in PATH (try 'module load apptainer' or 'module load singularity')"
     fi
-    for c in apptainer singularity; do
-        if command -v "$c" >/dev/null 2>&1; then
-            CONTAINER_RUNTIME=$c
-            return
-        fi
+    # The runtime does not create its temporary directory itself and fails
+    # when it is missing. Done on every call, not just before a pull: scratch
+    # filesystems get purged.
+    for v in APPTAINER_TMPDIR SINGULARITY_TMPDIR APPTAINER_CACHEDIR SINGULARITY_CACHEDIR; do
+        [[ -n ${!v:-} ]] || continue
+        mkdir -p "${!v}" || die "cannot create the directory $v points at: ${!v}"
     done
-    die "neither apptainer nor singularity is in PATH (try 'module load apptainer' or 'module load singularity')"
 }
 
 # Set NAME=VALUE inside the container. With --cleanenv only prefixed variables
