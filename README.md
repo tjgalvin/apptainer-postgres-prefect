@@ -122,7 +122,7 @@ for anything the file does not set.
 | `POSTGRES_PORT` | `5432` | Port PostgreSQL listens on, on `127.0.0.1` only. Must be free on the node. |
 | `PREFECT_SERVER_API_PORT` | `4200` | Port of the Prefect API and dashboard. Must be free on the node. |
 | `PREFECT_SERVER_PUBLIC_HOST` | host name of the node | Host name flows on compute nodes use to reach the server. |
-| `PREFECT_SERVER_UI_API_URL` | `http://<public host>:<port>/api` | URL your browser uses to reach the API. See "Opening the dashboard". |
+| `PREFECT_SERVER_UI_API_URL` | `http://<public host>:<port>/api` | URL your browser uses to reach the API. Must be a full URL starting with `http://` or `https://`. See "Opening the dashboard". |
 | `UVICORN_WORKERS` | `6` | Number of server worker processes. Lower it on a node with tight per-user limits. |
 | `POSTGRES_IMAGE` | `docker://postgres:18` | Image URI, or path of an existing `.sif`. See "PostgreSQL version". |
 | `PREFECT_IMAGE` | `docker://prefecthq/prefect:3-latest` | Image URI, or path of an existing `.sif`. Pin a release to match your Prefect client. |
@@ -142,6 +142,8 @@ for anything the file does not set.
 | `PREFECT_SERVER_SERVICES_DB_VACUUM_ENABLED` | `events,flow_runs` | What the database clean-up service prunes. |
 | `PREFECT_SERVER_SERVICES_DB_VACUUM_RETENTION_PERIOD` | `1209600` (14 days) | Age in seconds after which it prunes. |
 | `START_TIMEOUT` / `STOP_TIMEOUT` | `300` / `60` | Seconds to wait for a service to come up / shut down. |
+| `START_SETTLE` | `10` | Seconds the Prefect server has to stay up, after first answering, before `start` reports it as up. |
+| `START_ATTEMPTS` | `3` | How many times `start` starts the Prefect server if it exits while starting. `1` means no retry. |
 
 The containers do not inherit the environment of your shell. To pass any other
 Prefect setting into them, export it with the runtime's prefix, for example
@@ -236,9 +238,11 @@ Redis.
 - **`PREFECT_SERVER_UI_API_URL`** points at the node the server runs on rather
   than at a fixed host name.
 - **PostgreSQL 18 rather than 14.** See "PostgreSQL version".
-- **Nothing restarts the services.** There is no equivalent of
-  `restart: unless-stopped`; after a crash or a reboot of the node, run `start`
-  again.
+- **Nothing restarts the services once they are up.** There is no equivalent
+  of `restart: unless-stopped`; after a crash or a reboot of the node, run
+  `start` again. Only while starting does the launcher retry: if the Prefect
+  server exits before it has stayed up for `START_SETTLE` seconds, `start`
+  starts it again, up to `START_ATTEMPTS` times in total.
 
 ## Things to know on a login node
 
@@ -262,6 +266,15 @@ Redis.
 
 - **A service fails to start.** `start` prints the end of its log; the full
   logs are in `logs/`.
+- **"prefect server exited during startup ...; trying again", usually on the
+  first start with a new database.** Every server worker writes Prefect's
+  built-in block types into the database when it starts, and on an empty
+  database the workers can collide. One of them then fails with "current
+  transaction is aborted" in `logs/prefect.log`, and uvicorn stops the whole
+  server. The launcher starts it again; the attempt after one worker got
+  through succeeds, because Prefect remembers the step in
+  `prefect/memo_store.toml`. If all attempts fail this way, start once with
+  `UVICORN_WORKERS=1`, then set it back and `restart`.
 - **"port ... is already in use".** Another process on the node holds the port.
   Pick a different one.
 - **The dashboard loads but shows no data or cannot connect.** Your browser

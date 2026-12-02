@@ -80,11 +80,27 @@ PREFECT_SERVER_UI_API_URL=${PREFECT_SERVER_UI_API_URL:-}
 START_TIMEOUT=${START_TIMEOUT:-300}
 STOP_TIMEOUT=${STOP_TIMEOUT:-60}
 
+# The Prefect server only counts as started once it has stayed up for
+# START_SETTLE seconds after first answering, and it is started up to
+# START_ATTEMPTS times if it exits before that. On a new database its workers
+# can collide while they register Prefect's block types, which stops the whole
+# server; the next attempt gets through.
+START_SETTLE=${START_SETTLE:-10}
+START_ATTEMPTS=${START_ATTEMPTS:-3}
+
 for v in POSTGRES_PORT PREFECT_SERVER_API_PORT UVICORN_LIMIT_MAX_REQUESTS \
-         START_TIMEOUT STOP_TIMEOUT; do
+         START_TIMEOUT STOP_TIMEOUT START_SETTLE; do
     [[ ${!v} =~ ^[0-9]+$ ]] || die "$v must be a whole number, got '${!v}'"
 done
-[[ $UVICORN_WORKERS =~ ^[1-9][0-9]*$ ]] || die "UVICORN_WORKERS must be 1 or more, got '$UVICORN_WORKERS'"
+for v in UVICORN_WORKERS START_ATTEMPTS; do
+    [[ ${!v} =~ ^[1-9][0-9]*$ ]] || die "$v must be 1 or more, got '${!v}'"
+done
+
+# The dashboard hands this to the browser as is; anything but a full URL
+# (e.g. a bare host name) leaves it unable to reach the API.
+url_re='^https?://[^/[:space:]]+'
+[[ -z $PREFECT_SERVER_UI_API_URL || $PREFECT_SERVER_UI_API_URL =~ $url_re ]] ||
+    die "PREFECT_SERVER_UI_API_URL must be a full URL such as http://localhost:$PREFECT_SERVER_API_PORT/api, got '$PREFECT_SERVER_UI_API_URL'"
 
 # Every worker keeps its own connection pool, about 15 connections with
 # Prefect's defaults (5 plus 10 overflow). With 6 workers this comes to
@@ -346,16 +362,20 @@ stop_service() { # NAME SIGNAL
     log "$name stopped"
 }
 
+# Make sure nothing is left of a service this very process launched moments
+# ago as PID, which is why it is safe to kill its whole process group.
+sweep_service() { # NAME PID
+    stop_service "$1" TERM >/dev/null 2>&1
+    kill -s KILL -- "-$2" 2>/dev/null
+    rm -f "$RUN_DIR/$1.pid"
+}
+
 fail_start() { # NAME STATE(1 = timeout, 2 = died) PID
     local name=$1 why="exited during startup"
     (($2 == 1)) && why="was not ready after ${START_TIMEOUT}s"
     warn "$name $why; last lines of $LOG_DIR/$name.log:"
     tail -n 30 "$LOG_DIR/$name.log" >&2
-    stop_service "$name" TERM >/dev/null 2>&1
-    # The pid was launched moments ago by this very process, so it is safe to
-    # sweep up anything its process group left behind.
-    kill -s KILL -- "-$3" 2>/dev/null
-    rm -f "$RUN_DIR/$name.pid"
+    sweep_service "$name" "$3"
     exit 1
 }
 
@@ -503,8 +523,24 @@ migrate_database() {
     exit 1
 }
 
+# Has the server come up for good? Returns 0 if so, 1 if it did not answer in
+# time, 2 if it exited or stopped answering.
+prefect_came_up() {
+    local deadline
+    wait_until prefect "$START_TIMEOUT" prefect_ready || return $?
+    # One worker answering is not enough. All workers start at once, and if
+    # any of them fails to start, uvicorn stops the whole server moments
+    # later.
+    deadline=$((SECONDS + START_SETTLE))
+    while ((SECONDS < deadline)); do
+        sleep 1
+        service_pid prefect >/dev/null || return 2
+    done
+    wait_until prefect 20 prefect_ready || return 2
+}
+
 start_prefect() {
-    local pid state uvicorn_args
+    local pid state uvicorn_args attempt=1
     pid=$(service_pid prefect)
     state=$?
     if ((state == 0)); then
@@ -529,23 +565,35 @@ start_prefect() {
     fi
 
     log "starting prefect server on $PREFECT_SERVER_API_HOST:$PREFECT_SERVER_API_PORT (workers: $UVICORN_WORKERS)"
-    printf '\n===== %s: starting prefect on %s =====\n' "$(date)" "$THIS_HOST" >>"$LOG_DIR/prefect.log"
-    (
-        prefect_env
-        cenv PREFECT_SERVER_DATABASE_MIGRATE_ON_START false # done above
-        cd / && exec setsid "$CONTAINER_RUNTIME" exec "${RUN_OPTS[@]}" "${PREFECT_BINDS[@]}" \
-            "$PREFECT_SIF" \
-            uvicorn --factory prefect.server.api.server:create_app "${uvicorn_args[@]}"
-    ) >>"$LOG_DIR/prefect.log" 2>&1 </dev/null &
-    pid=$!
-    record_service prefect "$pid"
+    while :; do
+        printf '\n===== %s: starting prefect on %s (attempt %s of %s) =====\n' \
+            "$(date)" "$THIS_HOST" "$attempt" "$START_ATTEMPTS" >>"$LOG_DIR/prefect.log"
+        (
+            prefect_env
+            cenv PREFECT_SERVER_DATABASE_MIGRATE_ON_START false # done above
+            cd / && exec setsid "$CONTAINER_RUNTIME" exec "${RUN_OPTS[@]}" "${PREFECT_BINDS[@]}" \
+                "$PREFECT_SIF" \
+                uvicorn --factory prefect.server.api.server:create_app "${uvicorn_args[@]}"
+        ) >>"$LOG_DIR/prefect.log" 2>&1 </dev/null &
+        pid=$!
+        record_service prefect "$pid"
 
-    wait_until prefect "$START_TIMEOUT" prefect_ready
-    state=$?
-    if ((state != 0)); then
+        prefect_came_up
+        state=$?
+        ((state == 0)) && break
+        # Only an exit is worth another attempt; a server that never answers
+        # would just use up the timeout again.
+        if ((state == 2 && attempt < START_ATTEMPTS)); then
+            warn "prefect server exited during startup (attempt $attempt of $START_ATTEMPTS, see $LOG_DIR/prefect.log); trying again"
+            sweep_service prefect "$pid"
+            sleep 1
+            attempt=$((attempt + 1))
+            continue
+        fi
+        ((attempt > 1)) && warn "prefect server did not stay up in $attempt attempts"
         warn "postgres is left running; '$PROG stop' shuts it down"
         fail_start prefect "$state" "$pid"
-    fi
+    done
     log "prefect server is healthy"
 }
 
@@ -670,7 +718,8 @@ cmd_config() {
     printf 'POSTGRES_PASSWORD=%s\n' "$password"
     for v in POSTGRES_MAX_CONNECTIONS PREFECT_SERVER_API_HOST UVICORN_LIMIT_MAX_REQUESTS \
              PREFECT_SERVER_SERVICES_DB_VACUUM_ENABLED \
-             PREFECT_SERVER_SERVICES_DB_VACUUM_RETENTION_PERIOD START_TIMEOUT STOP_TIMEOUT; do
+             PREFECT_SERVER_SERVICES_DB_VACUUM_RETENTION_PERIOD START_TIMEOUT STOP_TIMEOUT \
+             START_SETTLE START_ATTEMPTS; do
         printf '%s=%s\n' "$v" "${!v}"
     done
 }

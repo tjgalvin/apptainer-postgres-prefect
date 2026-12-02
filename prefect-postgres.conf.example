@@ -50,7 +50,8 @@ PREFECT_SERVER_API_PORT=4200
 # Empty: the host name of the node the server is started on.
 PREFECT_SERVER_PUBLIC_HOST=
 
-# URL your *browser* uses to reach the API when the dashboard is open.
+# URL your *browser* uses to reach the API when the dashboard is open. It has
+# to be a full URL, with http:// in front and /api at the end.
 # Through an SSH tunnel this is http://localhost:4200/api.
 # Empty: http://<public host>:<api port>/api
 PREFECT_SERVER_UI_API_URL=
@@ -108,6 +109,12 @@ PREFECT_SERVER_UI_STATIC_DIRECTORY=
 # Seconds to wait for a service to come up / to shut down.
 #START_TIMEOUT=300
 #STOP_TIMEOUT=60
+
+# The Prefect server counts as started once it has stayed up this many seconds
+# after first answering. If it exits before that it is started again, up to
+# this many attempts in total (1 means no retry).
+#START_SETTLE=10
+#START_ATTEMPTS=3
 
 # Any other Prefect setting reaches the server through the runtime's prefix.
 #export APPTAINERENV_PREFECT_SERVER_LOGGING_LEVEL=DEBUG
