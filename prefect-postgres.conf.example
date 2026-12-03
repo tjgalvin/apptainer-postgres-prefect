@@ -24,15 +24,19 @@ CONTAINER_RUNTIME=
 
 # --- Storage -----------------------------------------------------------------
 # Directory for the images, the database, the logs and the pid files. It needs
-# a few GB, and has to be visible from the node the services run on. Project or
-# scratch space is a better place than a small home quota, but mind any purge
-# policy: the database lives here.
+# a few GB, and has to be visible from the node the services run on.
+#
+# Do NOT use storage that is purged of unused files (scratch space on most
+# clusters). A purge deletes database files while the server is running. Use
+# project or software space that is never purged. The same goes for the
+# directory that holds the launcher and this file.
 # Empty: the directory this script is in.
 PREFECT_STACK_DIR=
 
 # The container runtime keeps its own download cache in your home directory and
-# unpacks images under /tmp while pulling. Move them if either is tight; the
-# launcher creates the directories if they are missing.
+# unpacks images under /tmp while pulling. Move them if either is tight. These
+# two may be on purged scratch space: the launcher creates the directories
+# again if they are missing.
 # (Use the SINGULARITY_ names with Singularity.)
 #export APPTAINER_CACHEDIR=/scratch/$USER/apptainer-cache
 #export APPTAINER_TMPDIR=/scratch/$USER/apptainer-tmp

@@ -37,7 +37,8 @@ fi
 # functions are not always written to survive nounset.
 set -u
 
-# Everything persistent lives here: images, database, logs, pid files.
+# Everything persistent lives here: images, database, logs, pid files. It must
+# not be on storage that is purged of unused files.
 PREFECT_STACK_DIR=${PREFECT_STACK_DIR:-$SCRIPT_DIR}
 
 # Images: a URI that is pulled once into $PREFECT_STACK_DIR/images, or the path
@@ -251,14 +252,21 @@ ensure_image() { # REF SIF [force]
     die "could not pull $ref"
 }
 
+dir_has_content() { # DIR
+    [[ -d $1 && -n $(ls -A "$1" 2>/dev/null) ]]
+}
+
 load_password() {
     [[ -n $POSTGRES_PASSWORD ]] && return
     if [[ -s $PASSWORD_FILE ]]; then
         POSTGRES_PASSWORD=$(<"$PASSWORD_FILE")
         return
     fi
-    if [[ -e $PGDATA_DIR/PG_VERSION ]]; then
-        die "a database exists in $PGDATA_DIR but $PASSWORD_FILE is missing; set POSTGRES_PASSWORD to the password that database was created with"
+    # Generate a password only for a database that does not exist yet. A new
+    # one does not open an existing database, and writing it to the file would
+    # hide that the original is gone.
+    if dir_has_content "$PGDATA_DIR"; then
+        die "a database exists in $PGDATA_DIR but $PASSWORD_FILE is missing (deleted, perhaps by a purge of unused files). Restore the file, or set POSTGRES_PASSWORD to the password the database was created with. See 'If files have gone missing' in README.md."
     fi
     POSTGRES_PASSWORD=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
     [[ ${#POSTGRES_PASSWORD} -eq 48 ]] || die "could not generate a database password"
@@ -392,6 +400,16 @@ postgres_ready() {
         >/dev/null 2>&1
 }
 
+# Refuse a data directory that has files in it but no PG_VERSION. The image's
+# entrypoint takes such a directory for a new database and runs initdb, which
+# fails on a directory that is not empty. A purge of unused files leaves this
+# behind, and so does a first start that was interrupted.
+check_database_files() {
+    dir_has_content "$PGDATA_DIR" || return 0
+    [[ -s $PGDATA_DIR/PG_VERSION ]] && return 0
+    die "$PGDATA_DIR has files in it but no PG_VERSION, so it is not a complete database: files were deleted from it (perhaps by a purge of unused files), or its first start was interrupted. PostgreSQL is not started on it. See 'If files have gone missing' in README.md."
+}
+
 # Refuse to start an existing database with an image of another PostgreSQL
 # major version. PostgreSQL would refuse as well, but only with a line in its
 # log. If the image's version cannot be determined, leave it to PostgreSQL.
@@ -418,6 +436,7 @@ start_postgres() {
     ((state == 2)) && die_other_host postgres
     port_open 127.0.0.1 "$POSTGRES_PORT" &&
         die "port $POSTGRES_PORT is already in use on $THIS_HOST (someone else's database, or a leftover of this one: check 'ps -u $USER'); set POSTGRES_PORT to a free port"
+    check_database_files
     check_postgres_version
 
     mkdir -p "$PGDATA_DIR" "$POSTGRES_SOCKET_DIR" && chmod 700 "$DB_DIR" "$PGDATA_DIR" ||
@@ -691,6 +710,8 @@ cmd_config() {
         password='(set in the config file or environment; not shown)'
     elif [[ -s $PASSWORD_FILE ]]; then
         password="(generated; kept in $PASSWORD_FILE)"
+    elif dir_has_content "$PGDATA_DIR"; then
+        password="(MISSING: a database exists, but $PASSWORD_FILE does not)"
     else
         password='(will be generated on first start)'
     fi

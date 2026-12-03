@@ -117,8 +117,8 @@ for anything the file does not set.
 | --- | --- | --- |
 | `module load ...` line | none | Whatever puts `apptainer` or `singularity` in `PATH` on your cluster. |
 | `CONTAINER_RUNTIME` | `apptainer`, else `singularity` | Container command to use, if the automatic choice is wrong. |
-| `PREFECT_STACK_DIR` | directory of the script | Where images, database, logs and pid files are kept. Needs a few GB and must not be purged. |
-| `APPTAINER_CACHEDIR`, `APPTAINER_TMPDIR` | `~/.apptainer/cache`, `/tmp` | The runtime's own download cache and scratch space for pulling. Move them if home or `/tmp` is tight. The launcher creates them if missing. |
+| `PREFECT_STACK_DIR` | directory of the script | Where images, database, logs and pid files are kept. Needs a few GB, on storage that is never purged: not scratch space. See "Keep it off purged storage". |
+| `APPTAINER_CACHEDIR`, `APPTAINER_TMPDIR` | `~/.apptainer/cache`, `/tmp` | The runtime's own download cache and scratch space for pulling. Move them if home or `/tmp` is tight. The launcher creates them if missing, so these two may be on purged scratch space. |
 | `POSTGRES_PORT` | `5432` | Port PostgreSQL listens on, on `127.0.0.1` only. Must be free on the node. |
 | `PREFECT_SERVER_API_PORT` | `4200` | Port of the Prefect API and dashboard. Must be free on the node. |
 | `PREFECT_SERVER_PUBLIC_HOST` | host name of the node | Host name flows on compute nodes use to reach the server. |
@@ -158,7 +158,9 @@ needs it: only the Prefect server talks to the database.
 
 PostgreSQL stores the password when the database is created. Changing
 `POSTGRES_PASSWORD` later does not change it, and the server will then fail to
-log in.
+log in. For the same reason the launcher generates a password only for a new
+database: if the file is lost later, `start` refuses rather than writing a new
+one. See "If files have gone missing".
 
 If you do set `POSTGRES_PASSWORD` in `prefect-postgres.conf`, make the file
 readable only by you (`chmod 600`).
@@ -207,6 +209,49 @@ Everything is under `PREFECT_STACK_DIR`:
 To start again from an empty database, stop the services and delete
 `database/`.
 
+### Keep it off purged storage
+
+Scratch space on most clusters is purged: files that have not been used for
+some weeks are deleted. Do not put `PREFECT_STACK_DIR` there, nor the directory
+with the launcher and `prefect-postgres.conf`. Use project or software space
+that is never purged.
+
+A purge does not wait for the services to stop, and a stack that runs for
+months has files nothing touches in that time:
+
+- **Database files.** PostgreSQL only reads the tables that are being used. A
+  purge can delete the files of the others, and a database with files missing
+  cannot be repaired, only restored from a copy.
+- **Pid files and the password file.** They are read only when you run the
+  launcher. Without the pid files, `status` reports running services as
+  stopped.
+- **The images.** A missing image is pulled again on the next start, which
+  with a tag such as `3-latest` can be a newer version than before.
+
+Only the container runtime's own directories, `APPTAINER_CACHEDIR` and
+`APPTAINER_TMPDIR`, are fine on scratch space. The launcher creates them again
+if they are missing.
+
+### If files have gone missing
+
+Before it starts PostgreSQL on a `database/` directory that already has
+content, `start` checks for two files and refuses to go on without them:
+
+- **"... has files in it but no PG_VERSION".** `database/data/` is not a
+  complete database. If this was the very first start and it was interrupted,
+  or if the database holds nothing you need, stop the services, delete
+  `database/` and `start` again. Otherwise files were deleted from a database
+  that was in use, and more than this one are probably gone: restore
+  `database/` from a copy if you have one.
+- **"a database exists ... but .../postgres.password is missing".** The
+  launcher does not generate a new password here, because a new password does
+  not open an existing database. Restore the file, or set `POSTGRES_PASSWORD`
+  to the password the database was created with. If the password is lost, the
+  data is not: as the owner of the files you can set a new password with
+  PostgreSQL's
+  [single-user mode](https://www.postgresql.org/docs/current/app-postgres.html#APP-POSTGRES-SINGLE-USER),
+  which the launcher does not automate.
+
 ## How the server is run
 
 As in the compose file, the server is `uvicorn` started directly on Prefect's
@@ -253,9 +298,11 @@ Redis.
   refuses to act, because two PostgreSQL servers on one data directory corrupt
   it.
 - **Storage.** The images take several hundred MB and the database grows with
-  use, so point `PREFECT_STACK_DIR` at project or scratch space rather than a
-  small home quota. Apptainer's own download cache defaults to `~/.apptainer`;
-  set `APPTAINER_CACHEDIR` (or `SINGULARITY_CACHEDIR`) to move it.
+  use, so a small home quota may not be enough for `PREFECT_STACK_DIR`. Use
+  project or software space, not scratch space that is purged: see "Keep it
+  off purged storage". Apptainer's own download cache defaults to
+  `~/.apptainer`; set `APPTAINER_CACHEDIR` (or `SINGULARITY_CACHEDIR`) to move
+  it.
 - **Resource limits.** Six server workers and their database connections are a
   noticeable load for a shared node. If the node limits processes or memory per
   user, lower `UVICORN_WORKERS`.
@@ -282,6 +329,10 @@ Redis.
 - **"the database ... was created by PostgreSQL N, but POSTGRES_IMAGE ... is
   PostgreSQL M".** The image changed major version under an existing database.
   See "Changing the PostgreSQL version".
+- **"... has files in it but no PG_VERSION", or "a database exists ... but
+  .../postgres.password is missing".** Files were deleted from `database/`,
+  typically by a purge of unused files, or the first start was interrupted.
+  See "If files have gone missing".
 - **A setting does not seem to take effect.** Run `./prefect-postgres.sh config`
   to see the values in use and the config file that was read. A value in the
   file wins over the environment.
