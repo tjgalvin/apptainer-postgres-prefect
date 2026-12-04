@@ -15,7 +15,8 @@ What differs from one cluster to the next goes in one file,
 ## Requirements
 
 - `apptainer` or `singularity` in `PATH` (run `module load ...` first if your
-  site needs it)
+  site needs it). On a node whose time zone is not UTC it has to be Apptainer
+  1.1 or SingularityCE 3.10, or later; see "Time zone".
 - `bash` and `setsid`, which every Linux node has
 - Internet access for the first start, to pull the images from Docker Hub
 
@@ -266,6 +267,57 @@ Started this way, each worker also runs Prefect's background services
 `prefect server start --workers N` would refuse this arrangement and insist on
 Redis.
 
+## Time zone
+
+Both containers run on UTC, as they do under Docker, whatever the time zone of
+the node. The launcher has to arrange that, because of what the container
+runtime does with `/etc/localtime`:
+
+- By default Apptainer and Singularity bind-mount the node's `/etc/localtime`
+  into every container.
+- In both images `/etc/localtime` is a symlink to
+  `/usr/share/zoneinfo/Etc/UTC`. The mount follows the symlink, so the node's
+  zone file ends up on top of the image's UTC zone file.
+- Inside the container the zone named `UTC` is then the node's zone. The
+  Prefect server asks for "now in UTC" by that name, and stamps what it writes
+  with the node's wall-clock time labelled as UTC.
+
+On a node that is not on UTC, every time the server generates itself is then
+wrong by the node's UTC offset: when a flow run was created, when it started
+and ended, and the times of its states. Times sent by clients, such as the
+timestamp of a log line, are right. On a node at UTC+8, a new run does not
+appear in the dashboard's "past 7 days" view until eight hours after it
+started, and run durations can come out negative.
+
+What the launcher does about it:
+
+- It starts every container with `--no-mount /etc/localtime`, which drops that
+  one default mount. This needs SingularityCE 3.10 or Apptainer 1.1, or later.
+  Older releases accept the option but ignore it, with no more than a warning.
+- So the option is not taken on trust. Before it starts a service, `start`
+  checks inside that service's container that the zone named `UTC` is at
+  offset zero, and refuses to start the service if it is not.
+
+Times the two services write to `logs/` are in UTC as a result. The launcher's
+own marker lines in those files (`===== ... starting ...`) are in the node's
+local time.
+
+### A deployment started before this was fixed
+
+A server started with an earlier version of the launcher, on a node that is
+not on UTC, has the problem. The fix takes effect when both services are
+started again (`restart`): a running container keeps the mounts it was started
+with.
+
+- **Rows written before the restart keep their shifted times.** Nothing
+  corrects them, and the launcher has no migration for it. Runs recorded
+  before the restart stay where they are in the dashboard, off by the node's
+  UTC offset.
+- **A run that is in progress across the restart** gets a shifted start and a
+  correct end, so its duration is wrong by the offset and can be negative.
+- **The times in `logs/` change to UTC.** Until the restart the services wrote
+  them in the node's local time.
+
 ## Differences from the Docker Compose setup
 
 - **No container network.** Both services use the node's network directly, so
@@ -283,6 +335,8 @@ Redis.
 - **`PREFECT_SERVER_UI_API_URL`** points at the node the server runs on rather
   than at a fixed host name.
 - **PostgreSQL 18 rather than 14.** See "PostgreSQL version".
+- **The node's time zone has to be kept out of the containers.** Docker does
+  not mount it; Apptainer and Singularity do. See "Time zone".
 - **Nothing restarts the services once they are up.** There is no equivalent
   of `restart: unless-stopped`; after a crash or a reboot of the node, run
   `start` again. Only while starting does the launcher retry: if the Prefect
@@ -333,6 +387,15 @@ Redis.
   .../postgres.password is missing".** Files were deleted from `database/`,
   typically by a purge of unused files, or the first start was interrupted.
   See "If files have gone missing".
+- **"inside the ... container the time zone named UTC is at offset ..., not
+  +0000".** The container runtime mounted the node's time zone over the
+  image's UTC zone, and is too old to be told not to. Use SingularityCE 3.10
+  or Apptainer 1.1, or later. Clusters often provide several versions as
+  modules; the `module load` line for the one to use goes in
+  `prefect-postgres.conf`. See "Time zone".
+- **Flow runs show up hours late in the dashboard, or have negative
+  durations.** The server was started before the launcher kept the node's
+  time zone out of the containers. See "Time zone".
 - **A setting does not seem to take effect.** Run `./prefect-postgres.sh config`
   to see the values in use and the config file that was read. A value in the
   file wins over the environment.

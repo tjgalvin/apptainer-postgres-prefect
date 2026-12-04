@@ -166,14 +166,39 @@ PREFECT_SIF=$(sif_path "$PREFECT_IMAGE")
 # Options for every container: do not inherit the host environment (a login
 # shell usually carries PREFECT_* / PYTHONPATH for the client side) and do not
 # mount $HOME (host ~/.local, ~/.prefect and ~/.bashrc must not leak in).
+# find_runtime adds "--no-mount /etc/localtime" where the runtime has that
+# option; check_utc_zone has the reason.
 RUN_OPTS=(--cleanenv --no-home)
+NO_LOCALTIME_PASSED=''
+
+# Run inside a container: exit with status 3, after printing the offset found,
+# if the zone named UTC is not at offset zero. Besides now, a day in January
+# and one in July are tried, because a host zone such as Europe/London is at
+# zero for only part of the year. The Python one is for the Prefect image and
+# asks the way the server does. It uses the standard library only: importing
+# prefect would create PREFECT_HOME. The shell one is for the PostgreSQL image,
+# which has no Python; PostgreSQL reads the same system zone files as date.
+UTC_CHECK_PY='import datetime as d, sys, zoneinfo
+u = zoneinfo.ZoneInfo("UTC")
+for t in (d.datetime.now(u), d.datetime(2026, 1, 15, tzinfo=u), d.datetime(2026, 7, 15, tzinfo=u)):
+    z = t.strftime("%z")
+    if z != "+0000":
+        print(z)
+        sys.exit(3)
+print("+0000")'
+# shellcheck disable=SC2016 # expanded by sh inside the container, not here
+UTC_CHECK_SH='for t in "" "-d @1768435200" "-d @1784073600"; do
+    z=$(TZ=Etc/UTC date $t +%z) || exit 1
+    [ "$z" = +0000 ] || { echo "$z"; exit 3; }
+done
+echo +0000'
 
 # ----------------------------------------------------------------------------
 # Helpers
 # ----------------------------------------------------------------------------
 
 find_runtime() {
-    local c v
+    local c v help
     if [[ -n $CONTAINER_RUNTIME ]]; then
         command -v "$CONTAINER_RUNTIME" >/dev/null 2>&1 ||
             die "CONTAINER_RUNTIME='$CONTAINER_RUNTIME' is not in PATH"
@@ -186,6 +211,17 @@ find_runtime() {
         done
         [[ -n $CONTAINER_RUNTIME ]] ||
             die "neither apptainer nor singularity is in PATH (try 'module load apptainer' or 'module load singularity')"
+    fi
+    # Keep the host's /etc/localtime out of every container. A runtime that
+    # does not have --no-mount at all (before Singularity 3.7) would reject
+    # each command, so only pass it where the help text lists it. Whether it
+    # worked is for check_utc_zone to find out.
+    if [[ -z $NO_LOCALTIME_PASSED ]]; then
+        help=$("$CONTAINER_RUNTIME" exec --help 2>&1)
+        if [[ $help == *--no-mount* ]]; then
+            RUN_OPTS+=(--no-mount /etc/localtime)
+            NO_LOCALTIME_PASSED=1
+        fi
     fi
     # The runtime does not create its temporary directory itself and fails
     # when it is missing. Done on every call, not just before a pull: scratch
@@ -254,6 +290,46 @@ ensure_image() { # REF SIF [force]
 
 dir_has_content() { # DIR
     [[ -d $1 && -n $(ls -A "$1" 2>/dev/null) ]]
+}
+
+# Refuse to start a service whose container has a wrong UTC zone. Returns 1
+# after printing why.
+#
+# By default the runtime bind-mounts the host's /etc/localtime into every
+# container. In both images /etc/localtime is a symlink to
+# /usr/share/zoneinfo/Etc/UTC, and the mount follows it, so the host's zone
+# file lands on top of the image's UTC zone file. Inside the container the
+# zone named UTC is then the host's zone. The Prefect server asks for "now in
+# UTC" by that name, and would stamp everything it writes with the host's wall
+# clock labelled as UTC.
+#
+# "--no-mount /etc/localtime" in RUN_OPTS turns that mount off, but not every
+# runtime honours it: SingularityCE before 3.10 and Apptainer before 1.1 know
+# --no-mount, yet ignore a path given to it with no more than a warning. So
+# the option is not taken on trust; this looks at the outcome instead.
+check_utc_zone() { # NAME SIF COMMAND... (one of the UTC_CHECK_ commands)
+    local name=$1 sif=$2 out rc version cause line offset='' re='^[+-][0-9]{4}$'
+    shift 2
+    out=$(cd / && "$CONTAINER_RUNTIME" exec "${RUN_OPTS[@]}" "$sif" "$@" 2>&1 </dev/null)
+    rc=$?
+    ((rc == 0)) && return 0
+    version=$("$CONTAINER_RUNTIME" --version 2>/dev/null)
+    version=${version:-$CONTAINER_RUNTIME, version unknown}
+    if ((rc != 3)); then
+        log "ERROR: could not check the time zone inside the $name container (exit status $rc, $version); output: ${out:-none}. $name was not started. See 'Time zone' in README.md."
+        return 1
+    fi
+    if [[ -n $NO_LOCALTIME_PASSED ]]; then
+        cause="'--no-mount /etc/localtime', which the launcher passes to prevent this, had no effect. SingularityCE before 3.10 and Apptainer before 1.1 ignore it (this is $version)"
+    else
+        cause="this runtime has no --no-mount option to prevent it; that needs SingularityCE 3.10 or Apptainer 1.1, or later (this is $version)"
+    fi
+    # The runtime may print warnings of its own around the command's output.
+    while IFS= read -r line; do
+        [[ $line =~ $re ]] && offset=$line
+    done <<<"$out"
+    log "ERROR: inside the $name container the time zone named UTC is at offset ${offset:-(not reported)}, not +0000. The container runtime mounted this node's /etc/localtime over the image's UTC zone file, and $cause. $name was not started: the Prefect server would record every time wrong by that offset. See 'Time zone' in README.md."
+    return 1
 }
 
 load_password() {
@@ -437,6 +513,7 @@ start_postgres() {
     port_open 127.0.0.1 "$POSTGRES_PORT" &&
         die "port $POSTGRES_PORT is already in use on $THIS_HOST (someone else's database, or a leftover of this one: check 'ps -u $USER'); set POSTGRES_PORT to a free port"
     check_database_files
+    check_utc_zone postgres "$POSTGRES_SIF" sh -c "$UTC_CHECK_SH" || exit 1
     check_postgres_version
 
     mkdir -p "$PGDATA_DIR" "$POSTGRES_SOCKET_DIR" && chmod 700 "$DB_DIR" "$PGDATA_DIR" ||
@@ -569,6 +646,10 @@ start_prefect() {
     ((state == 2)) && die_other_host prefect
     port_open "$PREFECT_PROBE_HOST" "$PREFECT_SERVER_API_PORT" &&
         die "port $PREFECT_SERVER_API_PORT is already in use on $THIS_HOST; set PREFECT_SERVER_API_PORT to a free port"
+    if ! check_utc_zone prefect "$PREFECT_SIF" python -B -c "$UTC_CHECK_PY"; then
+        warn "postgres is left running; '$PROG stop' shuts it down"
+        exit 1
+    fi
 
     mkdir -p "$PREFECT_HOME_DIR" "$PREFECT_SERVER_UI_STATIC_DIRECTORY" ||
         die "cannot create $PREFECT_HOME_DIR and $PREFECT_SERVER_UI_STATIC_DIRECTORY"
